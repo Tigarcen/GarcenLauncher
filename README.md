@@ -49,6 +49,8 @@ PATH="/c/ProgramData/mingw64/mingw64/bin:$PATH" windres src/version.rc -o versio
   - 窗口左下角有一上一下的两个按钮，用于调整透明度
 - 亮色和暗色主题
   - 窗口右下角有一个切换主题的按钮，点击后就能切换主题
+- 键盘导航
+  - 使用Tab键和方向键在项目列表中进行导航
 
 #### 互斥锁
 - 程序启动时，会检查是否有其他实例在运行
@@ -110,6 +112,8 @@ PATH="/c/ProgramData/mingw64/mingw64/bin:$PATH" windres src/version.rc -o versio
   - Use the up and down buttons in the lower-left corner of the window to adjust its opacity.
 - Light and Dark Themes
   - Click the theme button in the lower-right corner of the window to switch themes.
+- Keyboard Keyboard Navigation
+  - Use the tab and arrow keys to navigate the list of items.
 
 #### Single-Instance Mutex
 - At startup, the application checks whether another instance is already running.
