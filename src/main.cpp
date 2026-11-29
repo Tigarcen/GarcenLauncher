@@ -80,6 +80,61 @@ std::vector<Item> ViewItems;
 // Hierarchy navigation cursor; empty when viewing the root level
 std::vector<int> Levels;
 
+// Keyboard preselected item index per navigation level. The entry at the
+// current depth is read/written by the arrow keys; a missing entry (or -1)
+// means nothing is preselected at that level. It stays empty while nothing
+// has been preselected anywhere, which is the initial state.
+std::vector<int> selectedIndexs;
+
+static int CurrentPreselection()
+{
+    const size_t depth = Levels.size();
+
+    if (depth < selectedIndexs.size())
+        return selectedIndexs[depth];
+
+    return -1;
+}
+
+static bool HasPreselection()
+{
+    return CurrentPreselection() >= 0;
+}
+
+// Drop trailing "nothing preselected" entries so an empty vector really
+// means no preselection at any level.
+static void PrunePreselection()
+{
+    while (!selectedIndexs.empty() && selectedIndexs.back() < 0)
+        selectedIndexs.pop_back();
+}
+
+// Preselect the item at `index` in the current level
+static void SetPreselection(int index)
+{
+    const size_t depth = Levels.size();
+
+    if (selectedIndexs.size() <= depth)
+        selectedIndexs.resize(depth + 1, -1);
+
+    selectedIndexs[depth] = index;
+}
+
+// Clear the current level's preselection; returns true when it changed
+static bool ClearPreselection()
+{
+    const size_t depth = Levels.size();
+
+    if (depth < selectedIndexs.size() && selectedIndexs[depth] >= 0)
+    {
+        selectedIndexs[depth] = -1;
+        PrunePreselection();
+        return true;
+    }
+
+    return false;
+}
+
 // Name of the page currently being painted
 std::wstring paintPageName = L"home";
 
@@ -1273,6 +1328,31 @@ void DrawFrameContent(int width, int height)
             }
         }
 
+        // Keyboard preselection: 1px dashed rounded outline (#017ad5)
+        {
+            const int preselect = CurrentPreselection();
+
+            if (preselect >= 0 &&
+                preselect < static_cast<int>(itemAreas.size()))
+            {
+                const ActionArea& sel = itemAreas[preselect];
+
+                Gdiplus::GraphicsPath selPath;
+                AddRoundedRectPath(selPath,
+                    static_cast<float>(sel.x) + 0.5f,
+                    static_cast<float>(sel.y) - fracOffset + 0.5f,
+                    static_cast<float>(sel.width) - 1.0f,
+                    static_cast<float>(sel.height) - 1.0f,
+                    8.0f);
+
+                Gdiplus::Pen selPen(
+                    Gdiplus::Color(255, 0x01, 0x7a, 0xd5), 1.0f);
+                selPen.SetDashStyle(Gdiplus::DashStyleDash);
+
+                graphics.DrawPath(&selPen, &selPath);
+            }
+        }
+
         // Insertion indicator anchored to the last item — above the items,
         // below the scrollbar thumb
         if (g_insertionVisible)
@@ -1804,6 +1884,10 @@ void RenderFrame(HWND hwnd)
 // ========================================
 
 constexpr int RESIZE_BORDER = 8;
+
+// Minimum window size enforced while dragging the sizing borders
+constexpr int MIN_WINDOW_WIDTH = 404;
+constexpr int MIN_WINDOW_HEIGHT = 336;
 
 void CenterWindowOnMonitor(HWND hwnd)
 {
@@ -3769,6 +3853,12 @@ static bool NavigateUp()
     HistoryItemsAreasCollect.pop_back();
     Levels.pop_back();
 
+    // Leaving a level drops its preselection; the parent level keeps its own
+    if (selectedIndexs.size() > Levels.size() + 1)
+        selectedIndexs.resize(Levels.size() + 1);
+
+    PrunePreselection();
+
     // Rebuild ViewItems from the root data using the remaining path
     // through the folder hierarchy. Copy the child list into a temporary
     // first: assigning ViewItems directly from ViewItems[i].children
@@ -4388,6 +4478,64 @@ static void ActivateItem(HWND hwnd, int idx)
     RenderFrame(hwnd);
 }
 
+// Columns used by the current grid layout (mirrors GetItemsAreas)
+static int ItemsPerRow()
+{
+    const int availableWidth =
+        g_frameWidth - viewArea.left - viewArea.right;
+    const int columns = availableWidth / ItemSize::width;
+
+    return columns > 0 ? columns : 1;
+}
+
+// Nudge the scroll target so the keyboard-preselected item is fully visible
+static void EnsurePreselectionVisible()
+{
+    const int preselect = CurrentPreselection();
+
+    if (preselect < 0)
+        return;
+
+    const std::vector<ActionArea> areas =
+        GetItemsAreas(ViewItems, viewArea, g_frameWidth);
+
+    if (preselect >= static_cast<int>(areas.size()))
+        return;
+
+    const int vaTop = viewArea.top;
+    const int vaBottom = g_frameHeight - viewArea.bottom;
+
+    int lastBottom = 0;
+
+    for (const ActionArea& a : areas)
+    {
+        if (a.y + a.height > lastBottom)
+            lastBottom = a.y + a.height;
+    }
+
+    int maxOffset = lastBottom - vaBottom;
+
+    if (maxOffset < 0)
+        maxOffset = 0;
+
+    const ActionArea& a = areas[preselect];
+
+    int offset = g_targetScrollOffsetY;
+
+    if (a.y - offset < vaTop)
+        offset = a.y - vaTop;
+    else if (a.y + a.height - offset > vaBottom)
+        offset = a.y + a.height - vaBottom;
+
+    if (offset < 0)
+        offset = 0;
+
+    if (offset > maxOffset)
+        offset = maxOffset;
+
+    g_targetScrollOffsetY = offset;
+}
+
 // ========================================
 // Window procedure
 // ========================================
@@ -4403,11 +4551,26 @@ LRESULT CALLBACK WindowProc(
     case WM_NCHITTEST:
         return HitTestSizingBorder(hwnd, lParam);
 
+    case WM_GETMINMAXINFO:
+    {
+        MINMAXINFO* pmmi = reinterpret_cast<MINMAXINFO*>(lParam);
+        pmmi->ptMinTrackSize.x = MIN_WINDOW_WIDTH;
+        pmmi->ptMinTrackSize.y = MIN_WINDOW_HEIGHT;
+        return 0;
+    }
+
     case WM_SIZE:
         if (wParam != SIZE_MINIMIZED)
         {
-            g_config.width = LOWORD(lParam);
-            g_config.height = HIWORD(lParam);
+            // Guard the persisted size against anything below the minimum
+            int width = LOWORD(lParam);
+            int height = HIWORD(lParam);
+
+            if (width < MIN_WINDOW_WIDTH) width = MIN_WINDOW_WIDTH;
+            if (height < MIN_WINDOW_HEIGHT) height = MIN_WINDOW_HEIGHT;
+
+            g_config.width = width;
+            g_config.height = height;
             RenderFrame(hwnd);
 
             // Keep the in-place rename editor over the strip.
@@ -4511,6 +4674,13 @@ LRESULT CALLBACK WindowProc(
 
                 RenderFrame(hwnd);
             }
+            // With a keyboard preselection, Esc clears it first; only an
+            // Esc press with nothing preselected navigates up / hides.
+            else if (HasPreselection())
+            {
+                if (ClearPreselection())
+                    RenderFrame(hwnd);
+            }
             // Inside a folder level Esc acts as Back; at the root it
             // hides the launcher as before.
             else if (!Levels.empty())
@@ -4522,10 +4692,121 @@ LRESULT CALLBACK WindowProc(
                 ShowWindow(hwnd, SW_HIDE);
             }
         }
+        else if (wParam == VK_RETURN)
+        {
+            // Enter launches a preselected leaf item or drills into a
+            // preselected group (both Enter keys arrive as VK_RETURN).
+            const int preselect = CurrentPreselection();
+
+            if (!isItemDragging &&
+                preselect >= 0 &&
+                preselect < static_cast<int>(ViewItems.size()))
+            {
+                if (ViewItems[preselect].children.empty())
+                {
+                    // Clear immediately — the launcher hides itself on open
+                    ClearPreselection();
+                    OpenItem(ViewItems[preselect].path);
+                }
+                else
+                {
+                    // The new level starts with nothing preselected; the
+                    // parent level keeps its entry for when we come back.
+                    ActivateItem(hwnd, preselect);
+                }
+            }
+        }
+        else if (wParam == VK_TAB)
+        {
+            // Tab preselects the first item, then cycles forward on repeat
+            if (!ViewItems.empty())
+            {
+                const int count = static_cast<int>(ViewItems.size());
+                const int cur = CurrentPreselection();
+                int next = cur < 0 ? 0 : cur + 1;
+
+                if (next >= count)
+                    next = 0;
+
+                SetPreselection(next);
+                EnsurePreselectionVisible();
+                RenderFrame(hwnd);
+            }
+        }
+        else if (wParam == VK_DOWN)
+        {
+            // Down moves a full row down (one row = itemsPerRow cells)
+            if (!ViewItems.empty())
+            {
+                const int count = static_cast<int>(ViewItems.size());
+                const int cur = CurrentPreselection();
+                int next = cur < 0 ? 0 : cur + ItemsPerRow();
+
+                if (next >= count)
+                    next = count - 1;
+
+                SetPreselection(next);
+                EnsurePreselectionVisible();
+                RenderFrame(hwnd);
+            }
+        }
+        else if (wParam == VK_RIGHT)
+        {
+            if (!ViewItems.empty())
+            {
+                const int count = static_cast<int>(ViewItems.size());
+                const int cur = CurrentPreselection();
+                int next = cur < 0 ? 0 : cur + 1;
+
+                if (next >= count)
+                    next = 0;
+
+                SetPreselection(next);
+                EnsurePreselectionVisible();
+                RenderFrame(hwnd);
+            }
+        }
+        else if (wParam == VK_UP)
+        {
+            // Up moves a full row up; stops at the first row
+            if (!ViewItems.empty())
+            {
+                const int count = static_cast<int>(ViewItems.size());
+                const int cur = CurrentPreselection();
+                int next = cur < 0 ? count - 1 : cur - ItemsPerRow();
+
+                if (next < 0)
+                    next = 0;
+
+                SetPreselection(next);
+                EnsurePreselectionVisible();
+                RenderFrame(hwnd);
+            }
+        }
+        else if (wParam == VK_LEFT)
+        {
+            if (!ViewItems.empty())
+            {
+                const int count = static_cast<int>(ViewItems.size());
+                const int cur = CurrentPreselection();
+                int next = cur < 0 ? count - 1 : cur - 1;
+
+                if (next < 0)
+                    next = count - 1;
+
+                SetPreselection(next);
+                EnsurePreselectionVisible();
+                RenderFrame(hwnd);
+            }
+        }
         return 0;
 
     case WM_LBUTTONDBLCLK:
         {
+            // Any mouse click clears the keyboard preselection
+            if (ClearPreselection())
+                RenderFrame(hwnd);
+
             // Double-click on the hierarchy name strip swaps it for a real
             // EDIT control. The strip area is kept in a dedicated global
             // rather than ActionAreas because the back button (20×20 at
@@ -4547,6 +4828,10 @@ LRESULT CALLBACK WindowProc(
 
     case WM_RBUTTONUP:
         {
+            // Any mouse click clears the keyboard preselection
+            if (ClearPreselection())
+                RenderFrame(hwnd);
+
             // Right-clicking the launcher commits an open rename, then
             // opens the item context menu when an item is under the cursor.
             if (g_renameActive)
@@ -4575,6 +4860,10 @@ LRESULT CALLBACK WindowProc(
 
     case WM_LBUTTONDOWN:
         {
+            // Any mouse click clears the keyboard preselection
+            if (ClearPreselection())
+                RenderFrame(hwnd);
+
             // Any click on the launcher commits an open rename before the
             // click is handled normally. Clicks on the editor itself go to
             // the popup, never here.
