@@ -437,7 +437,9 @@ struct IconCacheState
     std::vector<std::wstring> attempted;
     std::deque<std::wstring> queue;
     HANDLE wake = nullptr;
+    HANDLE thread = nullptr;  // kept so we can wait/terminate on shutdown
     bool workerStarted = false;
+    bool shutdown = false;
 };
 
 static IconCacheState& IconCache()
@@ -719,14 +721,16 @@ static void StoreIconSource(std::shared_ptr<const IconSource> source)
 static DWORD WINAPI IconPrefetchThread(LPVOID)
 {
     // SHGetFileInfoW can reach the shell namespace, so give the worker its
-    // own apartment. The thread lives until the process exits, which is why
-    // CoUninitialize is never paired with this call.
+    // own apartment.
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
 
     IconCacheState& state = IconCache();
 
     for (;;)
     {
+        if (state.shutdown)
+            break;
+
         std::wstring path;
 
         EnterCriticalSection(&state.lock);
@@ -748,9 +752,14 @@ static DWORD WINAPI IconPrefetchThread(LPVOID)
 
         if (path.empty())
         {
-            // No periodic wake-ups: every enqueue signals this event.
-            WaitForSingleObject(state.wake, INFINITE);
-            continue;
+            // Polling wait so shutdown can wake the thread promptly.
+            // SetEvent is still used for the normal queue-wake path.
+            DWORD wait = WaitForSingleObject(state.wake, 1000);
+
+            if (wait == WAIT_TIMEOUT || wait == WAIT_OBJECT_0)
+                continue;
+
+            break; // WAIT_FAILED or similar
         }
 
         IconSource extracted;
@@ -766,6 +775,7 @@ static DWORD WINAPI IconPrefetchThread(LPVOID)
         }
     }
 
+    CoUninitialize();
     return 0;
 }
 
@@ -790,7 +800,7 @@ void PrefetchIconSource(const std::wstring& path)
         if (worker)
         {
             SetThreadPriority(worker, THREAD_PRIORITY_BELOW_NORMAL);
-            CloseHandle(worker);
+            state.thread = worker; // keep handle for shutdown
             state.workerStarted = true;
         }
     }
@@ -799,6 +809,43 @@ void PrefetchIconSource(const std::wstring& path)
     LeaveCriticalSection(&state.lock);
 
     SetEvent(state.wake);
+}
+
+// Signal the background icon-prefetch thread to exit, wait briefly for it
+// to finish, then tear down. Call once during application shutdown.
+void ShutdownIconPrefetchThread()
+{
+    IconCacheState& state = IconCache();
+
+    HANDLE thread = nullptr;
+    EnterCriticalSection(&state.lock);
+    state.shutdown = true;
+    thread = state.thread;
+    state.thread = nullptr;
+    LeaveCriticalSection(&state.lock);
+
+    if (thread)
+    {
+        // Wake the thread so it sees the shutdown flag right away.
+        SetEvent(state.wake);
+
+        // Give the thread up to 500 ms to exit cleanly (most of the time
+        // it's idle waiting on the event so this returns immediately).
+        if (WaitForSingleObject(thread, 500) == WAIT_TIMEOUT)
+        {
+            TerminateThread(thread, 0);
+        }
+
+        CloseHandle(thread);
+    }
+
+    if (state.wake)
+    {
+        CloseHandle(state.wake);
+        state.wake = nullptr;
+    }
+
+    DeleteCriticalSection(&state.lock);
 }
 
 bool DrawExeIcon(
@@ -1078,6 +1125,20 @@ static bool IsWebIconPath(const std::wstring& path)
         _wcsnicmp(path.c_str(), L"https://", 8) == 0;
 }
 
+// Return true when the path is a filesystem path (not a web URL) that
+// no longer exists on disk. Web URLs always return false — they have no
+// filesystem location to check.
+static bool IsMissingPath(const std::wstring& path)
+{
+    if (path.empty())
+        return false;
+
+    if (IsWebIconPath(path))
+        return false;
+
+    return GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES;
+}
+
 void DrawItem(
     Gdiplus::Graphics& graphics,
     const Item& item,
@@ -1149,6 +1210,26 @@ void DrawItem(
         }
 
         drawName(item.name);
+
+        // Missing-path marker: draw "non-exist" in red near the top of
+        // the item area when a leaf item's filesystem path no longer
+        // exists. Web URLs are skipped — they have nothing to check on
+        // disk.
+        if (IsMissingPath(item.path))
+        {
+            static Gdiplus::SolidBrush missingBrush(
+                Gdiplus::Color(255, 255, 0, 0));
+            const Gdiplus::REAL top = areaY;
+            Gdiplus::StringFormat missingSfmt;
+            missingSfmt.SetAlignment(Gdiplus::StringAlignmentCenter);
+            Gdiplus::RectF missingRect(
+                static_cast<Gdiplus::REAL>(areaX),
+                top,
+                static_cast<Gdiplus::REAL>(areaWidth),
+                lineHeight);
+            graphics.DrawString(L"non-exist", -1, itemFont,
+                missingRect, &missingSfmt, &missingBrush);
+        }
     }
     else
     {

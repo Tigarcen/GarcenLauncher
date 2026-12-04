@@ -5980,6 +5980,12 @@ hotkey_done:
     SetAnimationTimerResolution(false);
     SetAnimationThreadPriority(false);
 
+    // Stop the background icon-prefetch thread as early as possible so
+    // it cannot hold shell handles or COM apartment state during the
+    // rest of shutdown (and so it does not prevent the process from
+    // terminating cleanly).
+    ShutdownIconPrefetchThread();
+
     ReleaseFrameBuffer();
 
     if (g_dropTarget)

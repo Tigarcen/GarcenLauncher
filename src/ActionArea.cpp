@@ -9,10 +9,18 @@ bool OpenItem(const std::wstring& path)
         return false;
     }
 
+    // Web URLs and missing filesystem paths should leave the launcher
+    // visible — hiding it around a failed open would look broken.
+    const bool isWebUrl =
+        _wcsnicmp(path.c_str(), L"http://", 7) == 0 ||
+        _wcsnicmp(path.c_str(), L"https://", 8) == 0;
+    const bool pathMissing = !isWebUrl &&
+        GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES;
+
     // Hide the launcher immediately when the item starts opening
     extern HWND g_hwnd;
 
-    if (g_hwnd)
+    if (g_hwnd && !pathMissing)
         ShowWindow(g_hwnd, SW_HIDE);
 
     // The shell may show UI for this request (e.g. the "Open with" picker

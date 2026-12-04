@@ -83,6 +83,10 @@ bool DrawExeIcon(
 // are ignored (they use the embedded web icon).
 void PrefetchIconSource(const std::wstring& path);
 
+// Signal the background prefetch thread to exit and tear down the cache.
+// Must be called once during application shutdown (before GdiplusShutdown).
+void ShutdownIconPrefetchThread();
+
 // ========================================
 // Scrollbar
 // ========================================
