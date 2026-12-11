@@ -11,6 +11,7 @@ struct Item
 {
     std::wstring name;
     std::wstring path;
+    std::wstring parameters;
     std::vector<Item> children;
 };
 

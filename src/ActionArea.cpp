@@ -2,7 +2,7 @@
 
 #include <shellapi.h>
 
-bool OpenItem(const std::wstring& path)
+bool OpenItem(const std::wstring& path, const std::wstring& parameters)
 {
     if (path.empty())
     {
@@ -38,7 +38,7 @@ bool OpenItem(const std::wstring& path)
         owner,
         L"open",
         path.c_str(),
-        nullptr,
+        parameters.empty() ? nullptr : parameters.c_str(),
         nullptr,
         SW_SHOWNORMAL);
 

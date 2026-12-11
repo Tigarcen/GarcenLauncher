@@ -26,8 +26,11 @@ struct ActionArea
 };
 
 // Open the file or folder at the given path with the default shell
-// handler. Returns true when the shell accepted the request.
-bool OpenItem(const std::wstring& path);
+// handler. When `parameters` is non-empty it is passed as the second
+// argument of ShellExecuteW (lpParameters). Returns true when the shell
+// accepted the request.
+bool OpenItem(const std::wstring& path,
+    const std::wstring& parameters = std::wstring());
 
 // ========================================
 // Action area

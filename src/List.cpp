@@ -291,6 +291,7 @@ static bool ParseItem(
 {
     TryGetString(object, L"name", item.name);
     TryGetString(object, L"path", item.path);
+    TryGetString(object, L"parameters", item.parameters);
 
     ListScopedHString childrenKey;
 
@@ -389,6 +390,9 @@ static void SerializeItem(const Item& item, std::wstring& out)
 
     out += L",\"path\":";
     AppendJsonEscaped(out, item.path);
+
+    out += L",\"parameters\":";
+    AppendJsonEscaped(out, item.parameters);
 
     out += L",\"children\":";
     SerializeItemArray(item.children, out);

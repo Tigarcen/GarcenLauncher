@@ -10,6 +10,9 @@
 ### 调试平台
 - Windows 11 25H2
 
+### 编译脚本
+- [build.ps1](build.ps1)
+
 ### 编译命令
 在项目根目录执行下面这一行命令（先编译版本资源，再编译源码并链接）：
 
@@ -32,25 +35,29 @@ taskkill /F /IM GarcenLauncher.exe 2>/dev/null; PATH="/c/ProgramData/mingw64/min
 ```
 
 ### 功能
-#### 拖入文件或文件夹
-- 拖住文件或文件夹，然后使用快捷键，就能把文件或文件夹拖入添加到列表中
-- 分组
-  - 把单项拖到其他项上，就能合并成一个分组
-- 排序
-  - 拖动图标，就能改变列表中的顺序
-- 删除
-  - 拖动单项或者分组到垃圾桶图标上，松手就能删除选中的项
-- 重命名
-  - 鼠标左击选中的项，就能重命名选中的项
-  - 分组的重命名也可以在分组内双击标题来修改
-- 文件位置
-  - 鼠标右击选中的项，就能打开选中的项所在文件夹
-- 透明度
-  - 窗口左下角有一上一下的两个按钮，用于调整透明度
-- 亮色和暗色主题
-  - 窗口右下角有一个切换主题的按钮，点击后就能切换主题
-- 键盘导航
-  - 使用Tab键和方向键在项目列表中进行导航
+#### 分组
+- 把单项拖到其他项上，就能合并成一个分组
+#### 排序
+- 拖动图标，就能改变列表中的顺序
+#### 删除
+- 拖动单项或者分组到垃圾桶图标上，松手就能删除选中的项
+#### 重命名
+- 鼠标左击选中的项，就能重命名选中的项
+- 分组的重命名也可以在分组内双击标题来修改
+#### 文件位置
+- 鼠标右击选中的项，就能打开选中的项所在文件夹
+#### 修改启动参数
+- 鼠标右击单项，选择"修改启动参数"，就能设置该项启动时传给目标程序的命令行参数
+- 参数会原样传给 `ShellExecuteW` 的 `lpParameters`
+#### 复制此项带参数
+- 鼠标右击单项，选择"复制此项带参数"，就能在当前项的后面紧挨着新增一个副本
+- 副本的路径与原项相同，名字会追加新输入的参数（如 `Chrome --incognito`），参数通过弹窗输入且不允许为空
+#### 透明度
+- 窗口左下角有一上一下的两个按钮，用于调整透明度
+#### 亮色和暗色主题
+- 窗口右下角有一个切换主题的按钮，点击后就能切换主题
+#### 键盘导航
+- 使用Tab键和方向键在项目列表中进行导航
 
 #### 互斥锁
 - 程序启动时，会检查是否有其他实例在运行
@@ -72,6 +79,9 @@ taskkill /F /IM GarcenLauncher.exe 2>/dev/null; PATH="/c/ProgramData/mingw64/min
 
 ### Tested Platform
 - Windows 11 25H2
+
+### Build Script
+- [build.ps1](build.ps1)
 
 ### Build Command
 Run the following command in the project root directory (compile the version resource first, then compile and link the source files):
@@ -95,25 +105,29 @@ taskkill /F /IM GarcenLauncher.exe 2>/dev/null; PATH="/c/ProgramData/mingw64/min
 ```
 
 ### Features
-#### Adding Files or Folders
-- Drag a file or folder and use the shortcut to add it to the list.
-- Groups
-  - Drag an item onto another item to merge them into a group.
-- Reordering
-  - Drag icons to change their order in the list.
-- Deletion
-  - Drag an item or group onto the trash icon and release it to delete the selected item.
-- Renaming
-  - Left-click a selected item to rename it.
-  - To rename a group, you can also double-click its title while inside the group.
-- File Location
-  - Right-click a selected item to open its containing folder.
-- Opacity
-  - Use the up and down buttons in the lower-left corner of the window to adjust its opacity.
-- Light and Dark Themes
-  - Click the theme button in the lower-right corner of the window to switch themes.
-- Keyboard Keyboard Navigation
-  - Use the tab and arrow keys to navigate the list of items.
+#### Groups
+- Drag an item onto another item to merge them into a group.
+#### Reordering
+- Drag icons to change their order in the list.
+#### Deletion
+- Drag an item or group onto the trash icon and release it to delete the selected item.
+#### Renaming
+- Left-click a selected item to rename it.
+- To rename a group, you can also double-click its title while inside the group.
+#### File Location
+- Right-click a selected item to open its containing folder.
+#### Edit Launch Parameters
+- Right-click an item and select "Parameters" to set the command-line arguments passed to the target program when launched.
+- The parameters are passed verbatim to `ShellExecuteW` as `lpParameters`.
+#### Duplicate With Parameters
+- Right-click an item and select "Duplicate With Parameters" to insert a new copy immediately after the current item.
+- The copy shares the original's path; its name is the original name followed by the new parameters (e.g. `Chrome --incognito`). The prompt requires a non-empty value.
+#### Opacity
+- Use the up and down buttons in the lower-left corner of the window to adjust its opacity.
+#### Light and Dark Themes
+- Click the theme button in the lower-right corner of the window to switch themes.
+#### Keyboard Navigation
+- Use the tab and arrow keys to navigate the list of items.
 
 #### Single-Instance Mutex
 - At startup, the application checks whether another instance is already running.

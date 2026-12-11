@@ -151,6 +151,8 @@ std::vector<HistoryItemsAreas> HistoryItemsAreasCollect;
 
 constexpr UINT IDM_ITEM_RENAME = 2101;
 constexpr UINT IDM_ITEM_LOCATION = 2102;
+constexpr UINT IDM_ITEM_PARAMETERS = 2103;
+constexpr UINT IDM_ITEM_DUPLICATE_WITH_PARAMS = 2104;
 
 // Item the open context menu belongs to, plus the Levels stack captured
 // when it was opened. Both commands verify the stack so a navigation that
@@ -374,6 +376,52 @@ int g_dragStartOffset = 0;
 bool g_scrollFrameRequested = false;
 
 ViewArea viewArea;
+
+// ========================================
+// In-window prompt overlay state
+// ========================================
+//
+// Semi-transparent overlay painted on every frame of the layered window,
+// paired with a single top-level WS_POPUP EDIT for keyboard input.
+
+struct PromptOverlay
+{
+    bool active = false;
+    HWND edit = nullptr;
+    RECT cardRect = {};
+    RECT inputRect = {};   // in main-window client coords — where the EDIT sits
+    RECT okRect = {};
+    RECT cancelRect = {};
+    std::wstring title;
+    std::wstring initial;
+    std::wstring result;
+    bool accepted = false;
+    bool allowEmpty = false;
+};
+
+static PromptOverlay g_prompt;
+
+// EDIT 子类化状态：透明背景 + 主题色文字
+static WNDPROC g_promptEditSubclass = nullptr;
+static HFONT g_promptEditFont = nullptr;
+static COLORREF g_promptEditTextColor = RGB(0x33, 0x33, 0x33);
+static COLORREF g_promptEditBgColor = RGB(0xff, 0xff, 0xff);
+
+// EDIT 子类化
+static LRESULT CALLBACK PromptEditProc(
+    HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
+{
+    return CallWindowProcW(g_promptEditSubclass, hwnd, msg, wParam, lParam);
+}
+
+// Forward declarations — full bodies live near the drop-target helpers.
+static void DrawPromptOverlay(Gdiplus::Graphics& g, int width, int height);
+static bool OpenPromptOverlay(
+    const std::wstring& title,
+    const std::wstring& initial,
+    bool allowEmpty,
+    std::wstring& result);
+static void ClosePromptOverlay();
 
 // ========================================
 // Scrollbar geometry
@@ -1854,6 +1902,16 @@ void RenderFrame(HWND hwnd)
     // that were underneath it.
     DrawDragGhost();
 
+    // Prompt overlay (dim backdrop + card + OK/Cancel rectangles). Painted
+    // into the same frame buffer so it updates atomically with every other
+    // element and never flickers between frames.
+    if (g_prompt.active)
+    {
+        Gdiplus::Graphics overlayGraphics(g_frameDC);
+        DrawPromptOverlay(overlayGraphics, width, height);
+        overlayGraphics.Flush();
+    }
+
     RECT windowRect;
     GetWindowRect(hwnd, &windowRect);
 
@@ -2524,8 +2582,15 @@ static void ShowItemContextMenu(HWND hwnd, int itemIndex)
     static const wchar_t* const leafLabels[] = {
         L"重命名 / Rename",
         L"位置 / Location",
+        L"修改启动参数 / Parameters",
+        L"复制此项带参数 / Duplicate With Parameters",
     };
-    static const UINT leafIds[] = {IDM_ITEM_RENAME, IDM_ITEM_LOCATION};
+    static const UINT leafIds[] = {
+        IDM_ITEM_RENAME,
+        IDM_ITEM_LOCATION,
+        IDM_ITEM_PARAMETERS,
+        IDM_ITEM_DUPLICATE_WITH_PARAMS,
+    };
 
     static const wchar_t* const groupLabels[] = {
         L"重命名 / Rename",
@@ -2537,7 +2602,7 @@ static void ShowItemContextMenu(HWND hwnd, int itemIndex)
 
     if (ViewItems[itemIndex].children.empty())
     {
-        ShowContextMenu(hwnd, g_config, leafLabels, leafIds, 2,
+        ShowContextMenu(hwnd, g_config, leafLabels, leafIds, 4,
             cursor.x, cursor.y);
     }
     else
@@ -2582,9 +2647,118 @@ static void RevealContextItem()
         nullptr, SW_SHOWNORMAL);
 }
 
+// Forward declaration — defined below with the overlay helpers.
+static bool OpenPromptOverlay(
+    const std::wstring& title,
+    const std::wstring& initial,
+    bool allowEmpty,
+    std::wstring& result);
+
+// "修改启动参数": pop an edit box pre-filled with the current
+// parameters string. On accept, write the change back to both the
+// live ViewItems entry and the persisted g_items tree, then save.
+static void ShowParametersContextItem(HWND hwnd)
+{
+    if (g_contextLevels != Levels)
+        return;
+
+    const int index = g_contextItemIndex;
+
+    if (index < 0 || index >= static_cast<int>(ViewItems.size()))
+        return;
+
+    // Groups have no command-line parameters to tweak.
+    if (!ViewItems[index].children.empty())
+        return;
+
+    const std::wstring& initial = ViewItems[index].parameters;
+
+    std::wstring result;
+
+    if (!OpenPromptOverlay(
+        L"修改启动参数 / Edit Launch Parameters",
+        initial, /*allowEmpty=*/true, result))
+    {
+        return; // user cancelled or create failed
+    }
+
+    if (result == ViewItems[index].parameters)
+        return; // unchanged — skip save
+
+    ViewItems[index].parameters = result;
+
+    // Mirror the change into the persistent g_items tree via Levels.
+    std::vector<Item>* cur = &g_items;
+    for (int levelIdx : Levels)
+    {
+        if (levelIdx < 0 || levelIdx >= static_cast<int>(cur->size()))
+            return;
+        cur = &(*cur)[levelIdx].children;
+    }
+
+    if (index >= 0 && index < static_cast<int>(cur->size()))
+        (*cur)[index].parameters = result;
+
+    UpdateList(g_items);
+    RenderFrame(hwnd);
+}
+
+// 右键菜单项：在当前项的后面紧挨着插入副本（path 相同，parameters 由弹窗输入）。
+// allowEmpty=false 意味着必须输入非空参数才会创建。
+static void ShowDuplicateWithParamsContextItem(HWND hwnd)
+{
+    if (g_contextLevels != Levels)
+        return;
+
+    const int index = g_contextItemIndex;
+    if (index < 0 || index >= static_cast<int>(ViewItems.size()))
+        return;
+
+    // Groups have no command-line parameters to duplicate with.
+    if (!ViewItems[index].children.empty())
+        return;
+
+    std::wstring newParams;
+    if (!OpenPromptOverlay(
+        L"复制此项带参数 / Duplicate With Parameters",
+        L"", /*allowEmpty=*/false, newParams))
+    {
+        return; // user cancelled
+    }
+
+    if (newParams.empty())
+        return; // defensive — allowEmpty=false should already block this
+
+    // Build the new item — path unchanged, new parameters,
+    // name appends the new parameters in parentheses.
+    Item duplicate = ViewItems[index];
+    duplicate.parameters = newParams;
+    duplicate.name += L" " + newParams;
+
+    // Mirror into ViewItems (used by the current visible grid).
+    ViewItems.insert(ViewItems.begin() + index + 1, duplicate);
+
+    // Mirror into persistent g_items tree via Levels.
+    std::vector<Item>* cur = &g_items;
+    for (int levelIdx : Levels)
+    {
+        if (levelIdx < 0 || levelIdx >= static_cast<int>(cur->size()))
+            return;
+        cur = &(*cur)[levelIdx].children;
+    }
+
+    cur->insert(cur->begin() + index + 1, duplicate);
+
+    UpdateList(g_items);
+    RenderFrame(hwnd);
+}
+
 // ========================================
 // Toggle launcher visibility
 // ========================================
+
+// Forward declaration — defined below with the overlay helpers.
+static void CancelPromptOverlay();
 
 void ToggleWindow()
 {
@@ -2592,6 +2766,10 @@ void ToggleWindow()
     {
         // Nothing floating above the launcher should outlive it.
         HidePopupMenu();
+
+        // Prompt overlay is part of the main window — cancel it so the
+        // hidden state stays consistent with nothing open on top.
+        CancelPromptOverlay();
 
         // Keep the name typed so far instead of dropping it silently.
         if (g_renameActive)
@@ -2618,8 +2796,7 @@ static void ShowWindowFront()
         return;
 
     HidePopupMenu();
-
-    // Compose before showing so the first visible frame is complete.
+    CancelPromptOverlay();
     RenderFrame(g_hwnd);
 
     if (IsIconic(g_hwnd))
@@ -2992,27 +3169,12 @@ static void UpdateInsertionIndicator(int clientX, int clientY)
 }
 
 // ========================================
-// URL text drops and webpage-name prompt
+// In-window prompt overlay helpers
 // ========================================
-
-constexpr wchar_t WEB_NAME_PROMPT_CLASS[] = L"GarcenLauncherWebNamePrompt";
-
-struct WebNamePromptState
-{
-    HWND edit = nullptr;
-    HWND hint = nullptr;
-    HFONT font = nullptr;
-    HBRUSH backgroundBrush = nullptr;
-    HBRUSH editBrush = nullptr;
-    COLORREF textColor = RGB(255, 255, 255);
-    COLORREF editBackgroundColor = RGB(0x2e, 0x33, 0x38);
-    bool lightTheme = false;
-    bool accepted = false;
-    std::wstring name;
-};
-
-static WebNamePromptState g_webNamePrompt;
-bool g_webNamePromptActive = false;
+//
+// PromptOverlay struct and g_prompt are declared with the other global
+// state near the top of the file. The drawing / open / close helpers live
+// here next to the OLE-drop helpers that consume them.
 
 static std::wstring TrimWebText(const std::wstring& text)
 {
@@ -3137,436 +3299,398 @@ static bool TryGetDroppedUrl(IDataObject* data, std::wstring& url)
     return false;
 }
 
-static void AcceptWebNamePrompt(HWND hwnd)
+// Draw the semi-transparent overlay + card + button rectangles into the
+// frame buffer. Called from RenderFrame right after DrawDragGhost, before
+// UpdateLayeredWindow pushes the DIB to the DWM.
+static void DrawPromptOverlay(Gdiplus::Graphics& g, int width, int height)
 {
-    const int length = GetWindowTextLengthW(g_webNamePrompt.edit);
-    std::wstring name(static_cast<size_t>(length), L'\0');
+    g.SetCompositingMode(Gdiplus::CompositingModeSourceOver);
+    g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+    g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHalf);
+    g.SetTextRenderingHint(Gdiplus::TextRenderingHintClearTypeGridFit);
 
-    if (length > 0)
-        GetWindowTextW(g_webNamePrompt.edit, &name[0], length + 1);
-
-    name = TrimWebText(name);
-
-    if (name.empty())
-    {
-        SetWindowTextW(g_webNamePrompt.hint,
-            L"名称不能为空，请重新输入。\n"
-            L"The name cannot be empty. Please enter a name.");
-        SetFocus(g_webNamePrompt.edit);
-        return;
-    }
-
-    g_webNamePrompt.name = name;
-    g_webNamePrompt.accepted = true;
-    DestroyWindow(hwnd);
-}
-
-static void DrawWebPromptButton(const DRAWITEMSTRUCT* draw)
-{
-    const int width = draw->rcItem.right - draw->rcItem.left;
-    const int height = draw->rcItem.bottom - draw->rcItem.top;
-    const bool isOk = draw->CtlID == 1;
-    const bool pressed = (draw->itemState & ODS_SELECTED) != 0;
-
-    Gdiplus::Graphics graphics(draw->hDC);
-    graphics.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
-
-    const Gdiplus::Color parentColor = g_webNamePrompt.lightTheme
-        ? Gdiplus::Color(255, 0xff, 0xff, 0xff)
-        : Gdiplus::Color(255, 0x22, 0x26, 0x2a);
-    Gdiplus::SolidBrush parentBrush(parentColor);
-    graphics.FillRectangle(&parentBrush,
-        draw->rcItem.left, draw->rcItem.top, width, height);
-
-    Gdiplus::Color background;
-    if (isOk)
-    {
-        background = pressed
-            ? Gdiplus::Color(255, 0x25, 0x9d, 0xd8)
-            : Gdiplus::Color(255, 0x2e, 0xaf, 0xf0);
-    }
-    else if (g_webNamePrompt.lightTheme)
-    {
-        background = pressed
-            ? Gdiplus::Color(255, 0xe5, 0xe5, 0xe5)
-            : Gdiplus::Color(255, 0xf2, 0xf2, 0xf2);
-    }
-    else
-    {
-        background = pressed
-            ? Gdiplus::Color(255, 0x27, 0x2c, 0x31)
-            : Gdiplus::Color(255, 0x2e, 0x33, 0x38);
-    }
-
-    Gdiplus::RectF bounds(
-        static_cast<Gdiplus::REAL>(draw->rcItem.left),
-        static_cast<Gdiplus::REAL>(draw->rcItem.top),
-        static_cast<Gdiplus::REAL>(width - 1),
-        static_cast<Gdiplus::REAL>(height - 1));
-
-    Gdiplus::GraphicsPath capsule;
-    AddRoundedRectPath(capsule,
-        bounds.X, bounds.Y, bounds.Width, bounds.Height,
-        height / 2.0f);
-    Gdiplus::SolidBrush backgroundBrush(background);
-    graphics.FillPath(&backgroundBrush, &capsule);
-
-    Gdiplus::FontFamily fontFamily(L"Microsoft YaHei");
-    Gdiplus::Font font(&fontFamily, 10.0f,
-        Gdiplus::FontStyleRegular, Gdiplus::UnitPoint);
-    Gdiplus::SolidBrush textBrush(isOk
-        ? Gdiplus::Color(255, 0xff, 0xff, 0xff)
-        : g_webNamePrompt.lightTheme
-            ? Gdiplus::Color(255, 0x33, 0x33, 0x33)
-            : Gdiplus::Color(255, 0xff, 0xff, 0xff));
-
-    Gdiplus::StringFormat format;
-    format.SetAlignment(Gdiplus::StringAlignmentCenter);
-    format.SetLineAlignment(Gdiplus::StringAlignmentCenter);
-
-    const wchar_t* text = isOk ? L"确定 / OK" : L"取消 / Cancel";
-    const Gdiplus::RectF textBounds(
-        static_cast<Gdiplus::REAL>(draw->rcItem.left),
-        static_cast<Gdiplus::REAL>(draw->rcItem.top + 2),
+    // Overlay backdrop —— 圆角矩形，和主窗同半径
+    Gdiplus::SolidBrush dimBrush(Gdiplus::Color(128, 0, 0, 0));
+    Gdiplus::GraphicsPath dimPath;
+    AddRoundedRectPath(dimPath,
+        0.0f, 0.0f,
         static_cast<Gdiplus::REAL>(width),
-        static_cast<Gdiplus::REAL>(height));
-    graphics.DrawString(text, -1, &font, textBounds, &format, &textBrush);
+        static_cast<Gdiplus::REAL>(height),
+        static_cast<Gdiplus::REAL>(g_config.radius));
+    g.FillPath(&dimBrush, &dimPath);
+
+    // Card centered in the whole window
+    const int cardW = 380;
+    const int cardH = 220;
+    const int cardX = (width - cardW) / 2;
+    const int cardY = (height - cardH) / 2;
+
+    g_prompt.cardRect = { cardX, cardY, cardX + cardW, cardY + cardH };
+
+    const bool darkTheme = _wcsicmp(g_config.theme, L"dark") == 0;
+    const Gdiplus::Color cardFill = darkTheme
+        ? Gdiplus::Color(255, 0x22, 0x26, 0x2a)
+        : Gdiplus::Color(255, 0xff, 0xff, 0xff);
+    const Gdiplus::Color borderColor = darkTheme
+        ? Gdiplus::Color(255, 0xff, 0xff, 0xff)
+        : Gdiplus::Color(255, 0x33, 0x33, 0x33);
+    const Gdiplus::Color titleColor = darkTheme
+        ? Gdiplus::Color(255, 0xff, 0xff, 0xff)
+        : Gdiplus::Color(255, 0x33, 0x33, 0x33);
+    const Gdiplus::Color accentColor = Gdiplus::Color(255, 0x2e, 0xaf, 0xf0);
+
+    Gdiplus::GraphicsPath cardPath;
+    AddRoundedRectPath(cardPath,
+        static_cast<Gdiplus::REAL>(cardX),
+        static_cast<Gdiplus::REAL>(cardY),
+        static_cast<Gdiplus::REAL>(cardW),
+        static_cast<Gdiplus::REAL>(cardH),
+        12.0f);
+
+    Gdiplus::SolidBrush cardBrush(cardFill);
+    g.FillPath(&cardBrush, &cardPath);
+
+    // Title text
+    Gdiplus::FontFamily fontFamily(L"Microsoft YaHei");
+    Gdiplus::Font titleFont(&fontFamily, 11.0f,
+        Gdiplus::FontStyleRegular, Gdiplus::UnitPoint);
+    Gdiplus::SolidBrush titleBrush(titleColor);
+    Gdiplus::SolidBrush accentBrush(accentColor);
+
+    // Title 用 Near 对齐（多行顶部对齐，Center 对多行没意义）
+    Gdiplus::StringFormat titleSf;
+    titleSf.SetAlignment(Gdiplus::StringAlignmentCenter);
+    titleSf.SetLineAlignment(Gdiplus::StringAlignmentNear);
+    titleSf.SetFormatFlags(Gdiplus::StringFormatFlagsNoClip);
+
+    // Title 区域：单行 ~28px，两行 ~44px（11pt × 1.6 lineHeight × 2）
+    const Gdiplus::REAL titleTop = static_cast<Gdiplus::REAL>(cardY + 16);
+    const Gdiplus::REAL titleLeft = static_cast<Gdiplus::REAL>(cardX + 20);
+    const Gdiplus::REAL titleWidth = static_cast<Gdiplus::REAL>(cardW - 40);
+    const Gdiplus::REAL titleHeight = 44.0f;
+    Gdiplus::RectF titleRect(titleLeft, titleTop, titleWidth, titleHeight);
+    g.DrawString(g_prompt.title.c_str(), -1, &titleFont, titleRect, &titleSf, &titleBrush);
+
+    // 按钮用 Center 对齐（单行文本，水平+垂直都居中）
+    Gdiplus::StringFormat sf;
+    sf.SetAlignment(Gdiplus::StringAlignmentCenter);
+    sf.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+
+    // 给 title 底下留 8px 间距再放 input 框
+    const int titleBottom = cardY + 16 + static_cast<int>(titleHeight + 0.5f);
+
+    // Input box rect
+    const int inputPadL = 24;
+    const int inputPadR = 24;
+    const int inputTop = titleBottom + 8;
+    const int inputH = 32;
+    const int inputX = cardX + inputPadL;
+    const int inputY = inputTop;
+    const int inputW = cardW - inputPadL - inputPadR;
+
+    g_prompt.inputRect = { inputX, inputY, inputX + inputW, inputY + inputH };
+
+    Gdiplus::GraphicsPath inputPath;
+    AddRoundedRectPath(inputPath,
+        static_cast<Gdiplus::REAL>(inputX),
+        static_cast<Gdiplus::REAL>(inputY),
+        static_cast<Gdiplus::REAL>(inputW),
+        static_cast<Gdiplus::REAL>(inputH),
+        6.0f);
+
+    // 外框填卡片同色（盖住缩一圈的 EDIT 四角） + 描边
+    Gdiplus::SolidBrush inputFillBrush(cardFill);
+    g.FillPath(&inputFillBrush, &inputPath);
+    Gdiplus::Pen inputBorderPen(borderColor, 1.0f);
+    g.DrawPath(&inputBorderPen, &inputPath);
+
+    // OK button
+    const int btnW = 110;
+    const int btnH = 32;
+    const int btnGap = 16;
+    const int btnY = cardY + cardH - btnH - 24;
+    const int okX = cardX + cardW / 2 - btnW - btnGap / 2;
+    const int cancelX = cardX + cardW / 2 + btnGap / 2;
+
+    g_prompt.okRect = { okX, btnY, okX + btnW, btnY + btnH };
+    g_prompt.cancelRect = { cancelX, btnY, cancelX + btnW, btnY + btnH };
+
+    // 查哪个 prompt 按钮正被 hover
+    bool hoverOk = false, hoverCancel = false;
+    if (g_hoveredAreaIndex >= 0 &&
+        g_hoveredAreaIndex < static_cast<int>(ActionAreas.size()))
+    {
+        const auto& hovKey = ActionAreas[g_hoveredAreaIndex].key;
+        if (hovKey == L"prompt_ok") hoverOk = true;
+        else if (hovKey == L"prompt_cancel") hoverCancel = true;
+    }
+
+    Gdiplus::GraphicsPath okPath;
+    AddRoundedRectPath(okPath,
+        static_cast<Gdiplus::REAL>(okX),
+        static_cast<Gdiplus::REAL>(btnY),
+        static_cast<Gdiplus::REAL>(btnW),
+        static_cast<Gdiplus::REAL>(btnH),
+        static_cast<Gdiplus::REAL>(btnH / 2));
+
+    // OK 按钮 hover 时 accent 加深（用 Color(255, R, G, B) 构造）
+    Gdiplus::SolidBrush okBrush(hoverOk
+        ? Gdiplus::Color(255, 0x23, 0x94, 0xc4)
+        : accentColor);
+    g.FillPath(&okBrush, &okPath);
+
+    Gdiplus::Font btnFont(&fontFamily, 10.0f,
+        Gdiplus::FontStyleRegular, Gdiplus::UnitPoint);
+    Gdiplus::SolidBrush btnTextBrush(Gdiplus::Color(255, 0xff, 0xff, 0xff));
+    Gdiplus::RectF okTextRect(
+        static_cast<Gdiplus::REAL>(okX),
+        static_cast<Gdiplus::REAL>(btnY + 2),
+        static_cast<Gdiplus::REAL>(btnW),
+        static_cast<Gdiplus::REAL>(btnH));
+    g.DrawString(L"确定 / OK", -1, &btnFont, okTextRect, &sf, &btnTextBrush);
+
+    // Cancel button
+    Gdiplus::GraphicsPath cancelPath;
+    AddRoundedRectPath(cancelPath,
+        static_cast<Gdiplus::REAL>(cancelX),
+        static_cast<Gdiplus::REAL>(btnY),
+        static_cast<Gdiplus::REAL>(btnW),
+        static_cast<Gdiplus::REAL>(btnH),
+        static_cast<Gdiplus::REAL>(btnH / 2));
+
+    Gdiplus::Pen cancelPen(accentColor, hoverCancel ? 2.2f : 1.5f);
+    g.DrawPath(&cancelPen, &cancelPath);
+
+    Gdiplus::RectF cancelTextRect(
+        static_cast<Gdiplus::REAL>(cancelX),
+        static_cast<Gdiplus::REAL>(btnY + 2),
+        static_cast<Gdiplus::REAL>(btnW),
+        static_cast<Gdiplus::REAL>(btnH));
+    g.DrawString(L"取消 / Cancel", -1, &btnFont, cancelTextRect, &sf, &accentBrush);
+
+    // 把 OK / Cancel 按钮注册成 ActionArea —— 这样既有的 hover / cursor /
+    // HitTestArea 机制自动生效，点击也能统一走 WM_LBUTTONDOWN 的 area 分发
+    ActionAreas.push_back(CreateArea(
+        L"button",
+        L"prompt_ok",
+        okX, btnY, btnW, btnH));
+
+    ActionAreas.push_back(CreateArea(
+        L"button",
+        L"prompt_cancel",
+        cancelX, btnY, btnW, btnH));
 }
 
-static LRESULT CALLBACK WebNamePromptProc(
-    HWND hwnd,
-    UINT message,
-    WPARAM wParam,
-    LPARAM lParam)
+// Destroy the EDIT and clear prompt state. Does NOT touch main-window
+// visibility — callers decide whether to hide the window afterwards.
+static void ClosePromptOverlay()
 {
-    switch (message)
+    if (g_prompt.edit && IsWindow(g_prompt.edit))
     {
-    case WM_COMMAND:
-        if (HIWORD(wParam) == BN_CLICKED)
-        {
-            if (LOWORD(wParam) == 1)
-                AcceptWebNamePrompt(hwnd);
-            else if (LOWORD(wParam) == 2)
-                DestroyWindow(hwnd);
+        DestroyWindow(g_prompt.edit);
+    }
+    g_prompt.edit = nullptr;
+    g_prompt.active = false;
+    g_promptEditSubclass = nullptr;
 
-            return 0;
-        }
-        break;
-
-    case WM_PAINT:
+    if (g_promptEditFont)
     {
-        PAINTSTRUCT paint = {};
-        HDC dc = BeginPaint(hwnd, &paint);
-
-        RECT client = {};
-        GetClientRect(hwnd, &client);
-
-        Gdiplus::Graphics graphics(dc);
-        graphics.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
-
-        // The EDIT is an inset, borderless rectangle on top of this
-        // antialiased capsule, so its native painting cannot square off
-        // the visible outline.
-        Gdiplus::GraphicsPath capsule;
-        AddRoundedRectPath(capsule,
-            20.0f, 74.0f,
-            static_cast<float>(client.right - client.left - 40),
-            34.0f, 17.0f);
-
-        const COLORREF editColor = g_webNamePrompt.editBackgroundColor;
-        Gdiplus::SolidBrush capsuleBrush(Gdiplus::Color(
-            255,
-            GetRValue(editColor),
-            GetGValue(editColor),
-            GetBValue(editColor)));
-        graphics.FillPath(&capsuleBrush, &capsule);
-
-        EndPaint(hwnd, &paint);
-        return 0;
+        DeleteObject(g_promptEditFont);
+        g_promptEditFont = nullptr;
     }
-
-    case WM_DRAWITEM:
-        if (wParam == 1 || wParam == 2)
-        {
-            DrawWebPromptButton(
-                reinterpret_cast<const DRAWITEMSTRUCT*>(lParam));
-            return 0;
-        }
-        break;
-
-    case WM_ERASEBKGND:
-    {
-        RECT client = {};
-        GetClientRect(hwnd, &client);
-        FillRect(
-            reinterpret_cast<HDC>(wParam),
-            &client,
-            g_webNamePrompt.backgroundBrush);
-        return 1;
-    }
-
-    case WM_CTLCOLORSTATIC:
-    {
-        HDC dc = reinterpret_cast<HDC>(wParam);
-        SetBkMode(dc, TRANSPARENT);
-        SetTextColor(dc, g_webNamePrompt.textColor);
-        return reinterpret_cast<LRESULT>(g_webNamePrompt.backgroundBrush);
-    }
-
-    case WM_CTLCOLOREDIT:
-    {
-        HDC dc = reinterpret_cast<HDC>(wParam);
-        SetTextColor(dc, g_webNamePrompt.textColor);
-        SetBkColor(dc, g_webNamePrompt.editBackgroundColor);
-        return reinterpret_cast<LRESULT>(g_webNamePrompt.editBrush);
-    }
-
-    case WM_CTLCOLORBTN:
-        SetTextColor(
-            reinterpret_cast<HDC>(wParam),
-            g_webNamePrompt.textColor);
-        return reinterpret_cast<LRESULT>(g_webNamePrompt.backgroundBrush);
-
-    case WM_CLOSE:
-        DestroyWindow(hwnd);
-        return 0;
-
-    case WM_DESTROY:
-        if (g_webNamePrompt.font)
-        {
-            DeleteObject(g_webNamePrompt.font);
-            g_webNamePrompt.font = nullptr;
-        }
-        if (g_webNamePrompt.backgroundBrush)
-        {
-            DeleteObject(g_webNamePrompt.backgroundBrush);
-            g_webNamePrompt.backgroundBrush = nullptr;
-        }
-        if (g_webNamePrompt.editBrush)
-        {
-            DeleteObject(g_webNamePrompt.editBrush);
-            g_webNamePrompt.editBrush = nullptr;
-        }
-        return 0;
-
-    default:
-        break;
-    }
-
-    return DefWindowProcW(hwnd, message, wParam, lParam);
 }
 
-// Ctrl+A in the prompt's single-line EDIT (handled by SelectAllOnCtrlA).
-static WNDPROC g_webNameEditSubclass = nullptr;
-
-static LRESULT CALLBACK WebNameEditProc(
-    HWND hwnd,
-    UINT message,
-    WPARAM wParam,
-    LPARAM lParam)
+static void OkPromptOverlay()
 {
-    if (SelectAllOnCtrlA(hwnd, message, wParam))
-        return 0;
+    int len = GetWindowTextLengthW(g_prompt.edit);
+    std::wstring text(static_cast<size_t>(len), L'\0');
+    if (len > 0)
+        GetWindowTextW(g_prompt.edit, &text[0], len + 1);
 
-    return CallWindowProcW(g_webNameEditSubclass, hwnd, message, wParam, lParam);
+    if (!g_prompt.allowEmpty)
+    {
+        text = TrimWebText(text);
+        if (text.empty())
+        {
+            // Non-empty required — re-focus the edit instead of closing.
+            if (g_prompt.edit && IsWindow(g_prompt.edit))
+            {
+                SetForegroundWindow(g_prompt.edit);
+                SetFocus(g_prompt.edit);
+                SendMessageW(g_prompt.edit, EM_SETSEL, 0, -1);
+            }
+            return;
+        }
+    }
+
+    g_prompt.result = text;
+    g_prompt.accepted = true;
+    ClosePromptOverlay();
 }
 
-// Modal only with respect to the launcher: the main window stays visible,
-// and the item is not created until this window has closed with OK.
-static bool ShowWebNamePrompt(
-    const std::wstring& defaultName,
-    std::wstring& name)
+static void CancelPromptOverlay()
 {
-    WNDCLASSEXW wc = {};
-    wc.cbSize = sizeof(wc);
-    wc.lpfnWndProc = WebNamePromptProc;
-    wc.hInstance = GetModuleHandleW(nullptr);
-    wc.hCursor = LoadCursorW(nullptr, MAKEINTRESOURCEW(32512)); // IDC_ARROW
-    wc.lpszClassName = WEB_NAME_PROMPT_CLASS;
-    RegisterClassExW(&wc);
+    g_prompt.accepted = false;
+    ClosePromptOverlay();
+}
 
-    g_webNamePrompt = {};
+// Show the in-window prompt overlay and run a short modal loop until the
+// user dismisses it. Returns true = OK (result filled), false = cancelled.
+static bool OpenPromptOverlay(
+    const std::wstring& title,
+    const std::wstring& initial,
+    bool allowEmpty,
+    std::wstring& result)
+{
+    if (!g_hwnd)
+        return false;
 
-    const bool lightTheme = _wcsicmp(g_config.theme, L"light") == 0;
-    const COLORREF background = lightTheme
-        ? RGB(0xff, 0xff, 0xff)
-        : RGB(0x22, 0x26, 0x2a);
+    RECT clientRect;
+    GetClientRect(g_hwnd, &clientRect);
+    const int width = clientRect.right - clientRect.left;
+    const int height = clientRect.bottom - clientRect.top;
+    if (width <= 0 || height <= 0)
+        return false;
 
-    g_webNamePrompt.lightTheme = lightTheme;
-    g_webNamePrompt.textColor = lightTheme
-        ? RGB(0x33, 0x33, 0x33)
-        : RGB(0xff, 0xff, 0xff);
-    g_webNamePrompt.editBackgroundColor = lightTheme
-        ? RGB(0xf2, 0xf2, 0xf2)
-        : RGB(0x2e, 0x33, 0x38);
-    g_webNamePrompt.backgroundBrush = CreateSolidBrush(background);
-    g_webNamePrompt.editBrush = CreateSolidBrush(
-        g_webNamePrompt.editBackgroundColor);
-    g_webNamePrompt.font = CreateFontW(
-        -16, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
-        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-        CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE,
-        L"Microsoft YaHei UI");
+    // Compute overlay rectangles into g_prompt. DrawPromptOverlay mirrors
+    // the same geometry during RenderFrame.
+    g_prompt.active = true;
+    g_prompt.title = title;
+    g_prompt.initial = initial;
+    g_prompt.allowEmpty = allowEmpty;
+    g_prompt.accepted = false;
+    g_prompt.result.clear();
 
-    constexpr int promptWidth = 420;
-    constexpr int promptHeight = 190;
+    const int cardW = 380;
+    const int cardH = 220;
+    const int cardX = (width - cardW) / 2;
+    const int cardY = (height - cardH) / 2;
 
-    RECT anchor = {0, 0, GetSystemMetrics(SM_CXSCREEN),
-        GetSystemMetrics(SM_CYSCREEN)};
+    const int inputPadL = 24;
+    const int inputTop = cardY + 68;
+    const int inputH = 32;
+    const int inputX = cardX + inputPadL;
+    const int inputY = inputTop;
+    const int inputW = cardW - inputPadL * 2;
 
-    if (g_hwnd)
-        GetWindowRect(g_hwnd, &anchor);
+    g_prompt.cardRect = { cardX, cardY, cardX + cardW, cardY + cardH };
+    g_prompt.inputRect = { inputX, inputY, inputX + inputW, inputY + inputH };
 
-    const int x = anchor.left +
-        (anchor.right - anchor.left - promptWidth) / 2;
-    const int y = anchor.top +
-        (anchor.bottom - anchor.top - promptHeight) / 2;
+    // EDIT 比 GDI+ 绘制的圆角输入框外框（inputRect）四周各缩进 4px，
+    // 这样外框的圆角弧盖在 EDIT 的四个角上，EDIT 完全藏在外框里。
+    const int editPad = 4;
+    const int editVertOffset = 2;   // 让 EDIT 文字视觉居中于 GDI+ 圆角外框
+    const int editX = inputX + editPad;
+    const int editY = inputY + editPad + editVertOffset;
+    const int editW = inputW - editPad * 2;
+    const int editH = inputH - editPad * 2;
 
-    g_webNamePromptActive = true;
+    POINT screenPt = { editX, editY };
+    ClientToScreen(g_hwnd, &screenPt);
 
-    HWND hwnd = CreateWindowExW(
-        WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
-        WEB_NAME_PROMPT_CLASS,
-        L"GarcenLauncher Webpage Name",
-        WS_POPUP,
-        x, y, promptWidth, promptHeight,
-        g_hwnd,
+    HINSTANCE hInst = GetModuleHandleW(nullptr);
+
+    // WS_POPUP：主窗是 WS_EX_LAYERED，WS_CHILD 会被 layered 机制合成掉
+    // 不可见，只能用 top-level window。owner=g_hwnd 让它发 WM_CTLCOLOR 给主窗。
+    g_prompt.edit = CreateWindowExW(
+        0,
+        L"EDIT",
+        initial.c_str(),
+        WS_POPUP | WS_TABSTOP | ES_AUTOHSCROLL,  // 无 WS_BORDER
+        screenPt.x, screenPt.y,
+        editW, editH,
+        g_hwnd,            // owner
         nullptr,
-        wc.hInstance,
+        hInst,
         nullptr);
 
-    if (!hwnd)
+    if (!g_prompt.edit)
     {
-        g_webNamePromptActive = false;
-        DeleteObject(g_webNamePrompt.backgroundBrush);
-        DeleteObject(g_webNamePrompt.editBrush);
-        DeleteObject(g_webNamePrompt.font);
-        g_webNamePrompt = {};
+        g_prompt.active = false;
         return false;
     }
 
-    if (g_config.radius > 0)
+    // 子类化 EDIT：WM_ERASEBKGND 填卡片同色背景 + 匹配主题色/字体
     {
-        const int diameter = g_config.radius * 2;
-        // SetWindowRgn takes ownership of the region handle.
-        SetWindowRgn(hwnd, CreateRoundRectRgn(
-            0, 0, promptWidth + 1, promptHeight + 1,
-            diameter, diameter), TRUE);
+        WNDPROC oldProc = reinterpret_cast<WNDPROC>(
+            GetWindowLongPtrW(g_prompt.edit, GWLP_WNDPROC));
+        if (oldProc)
+        {
+            g_promptEditSubclass = oldProc;
+            SetWindowLongPtrW(g_prompt.edit, GWLP_WNDPROC,
+                reinterpret_cast<LONG_PTR>(PromptEditProc));
+        }
     }
 
-    if (g_hwnd)
-        EnableWindow(g_hwnd, FALSE);
-
-    g_webNamePrompt.hint = CreateWindowExW(
-        0, L"STATIC",
-        L"请输入网页名称\nEnter a name for the webpage",
-        WS_CHILD | WS_VISIBLE | SS_CENTER,
-        20, 16, promptWidth - 40, 48,
-        hwnd, nullptr, wc.hInstance, nullptr);
-
-    g_webNamePrompt.edit = CreateWindowExW(
-        0, L"EDIT", defaultName.c_str(),
-        WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
-        32, 80, promptWidth - 64, 22,
-        hwnd, nullptr, wc.hInstance, nullptr);
-
-    if (g_webNamePrompt.edit)
+    // 字体：Microsoft YaHei 10pt，颜色按主题
     {
-        g_webNameEditSubclass = reinterpret_cast<WNDPROC>(
-            SetWindowLongPtrW(g_webNamePrompt.edit, GWLP_WNDPROC,
-                reinterpret_cast<LONG_PTR>(WebNameEditProc)));
+        const bool darkTheme = _wcsicmp(g_config.theme, L"dark") == 0;
+        const COLORREF textColor = darkTheme ? RGB(0xff, 0xff, 0xff) : RGB(0x33, 0x33, 0x33);
+        const COLORREF bgColor   = darkTheme ? RGB(0x22, 0x26, 0x2a) : RGB(0xff, 0xff, 0xff);
+        HFONT font = CreateFontW(
+            -14, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+            CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE,
+            L"Microsoft YaHei");
+        if (font)
+        {
+            SendMessageW(g_prompt.edit, WM_SETFONT,
+                reinterpret_cast<WPARAM>(font), TRUE);
+            g_promptEditFont = font;
+        }
+        g_promptEditTextColor = textColor;
+        g_promptEditBgColor   = bgColor;
     }
 
-    HWND okButton = CreateWindowExW(
-        0, L"BUTTON", L"确定 / OK",
-        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
-        174, 132, 110, 32,
-        hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(1)),
-        wc.hInstance, nullptr);
+    // Paint the overlay — first frame must include the dim backdrop + card.
+    RenderFrame(g_hwnd);
 
-    HWND cancelButton = CreateWindowExW(
-        0, L"BUTTON", L"取消 / Cancel",
-        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
-        290, 132, 110, 32,
-        hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(2)),
-        wc.hInstance, nullptr);
+    ShowWindow(g_prompt.edit, SW_SHOW);
+    UpdateWindow(g_prompt.edit);
+    SetForegroundWindow(g_prompt.edit);
+    SetFocus(g_prompt.edit);
 
-    const HWND controls[] = {
-        g_webNamePrompt.hint,
-        g_webNamePrompt.edit,
-        okButton,
-        cancelButton};
+    if (!initial.empty())
+        SendMessageW(g_prompt.edit, EM_SETSEL, 0, -1);
 
-    for (HWND control : controls)
+    SendMessageW(g_prompt.edit, EM_LIMITTEXT, 512, 0);
+
+    // Short modal loop — exits when ClosePromptOverlay sets active=false.
+    MSG msg = {};
+    while (g_prompt.active)
     {
-        if (control)
-            SendMessageW(control, WM_SETFONT,
-                reinterpret_cast<WPARAM>(g_webNamePrompt.font), TRUE);
-    }
-
-    if (g_webNamePrompt.edit)
-        SendMessageW(g_webNamePrompt.edit, EM_LIMITTEXT, 256, 0);
-
-    ShowWindow(hwnd, SW_SHOW);
-    UpdateWindow(hwnd);
-    SetForegroundWindow(hwnd);
-
-    if (g_webNamePrompt.edit)
-    {
-        SetFocus(g_webNamePrompt.edit);
-        SendMessageW(g_webNamePrompt.edit, EM_SETSEL, 0, -1);
-    }
-
-    MSG message = {};
-
-    while (IsWindow(hwnd))
-    {
-        const BOOL result = GetMessageW(&message, nullptr, 0, 0);
-        if (result <= 0)
+        BOOL r = GetMessageW(&msg, nullptr, 0, 0);
+        if (r <= 0)
             break;
 
-        if ((message.message == WM_KEYDOWN ||
-             message.message == WM_SYSKEYDOWN) &&
-            GetAncestor(message.hwnd, GA_ROOT) == hwnd)
+        // Intercept Enter / Esc before they reach the EDIT's own proc so we
+        // can route them to Ok / Cancel consistently regardless of which
+        // control has focus (there's only the EDIT, but belt-and-suspenders).
+        if ((msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN) &&
+            (msg.wParam == VK_ESCAPE || msg.wParam == VK_RETURN))
         {
-            if (message.wParam == VK_ESCAPE)
-            {
-                DestroyWindow(hwnd);
-                continue;
-            }
-
-            if (message.wParam == VK_RETURN)
-            {
-                if (GetFocus() == cancelButton)
-                    DestroyWindow(hwnd);
-                else
-                    AcceptWebNamePrompt(hwnd);
-                continue;
-            }
+            if (msg.wParam == VK_ESCAPE)
+                CancelPromptOverlay();
+            else
+                OkPromptOverlay();
+            continue;
         }
 
-        TranslateMessage(&message);
-        DispatchMessageW(&message);
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
     }
 
-    if (IsWindow(hwnd))
-        DestroyWindow(hwnd);
+    // If the edit somehow outlived the modal loop, clean it up.
+    if (g_prompt.edit && IsWindow(g_prompt.edit))
+        DestroyWindow(g_prompt.edit);
+    g_prompt.edit = nullptr;
 
-    if (g_hwnd)
-    {
-        EnableWindow(g_hwnd, TRUE);
-        SetForegroundWindow(g_hwnd);
-    }
-
-    g_webNamePromptActive = false;
-
-    if (!g_webNamePrompt.accepted)
+    if (!g_prompt.accepted)
         return false;
 
-    name = g_webNamePrompt.name;
+    result = g_prompt.result;
     return true;
 }
-
 // ========================================
 // OLE drop target
 // ========================================
@@ -3708,7 +3832,10 @@ public:
 
                 std::wstring webName;
 
-                if (ShowWebNamePrompt(DefaultWebName(url), webName))
+                if (OpenPromptOverlay(
+                    L"请输入网页名称\nEnter a name for the webpage",
+                    DefaultWebName(url),
+                    /*allowEmpty=*/false, webName))
                 {
                     if (toFolder)
                     {
@@ -4379,7 +4506,7 @@ static void ActivateItem(HWND hwnd, int idx)
 
     if (ViewItems[idx].children.empty())
     {
-        OpenItem(ViewItems[idx].path);
+        OpenItem(ViewItems[idx].path, ViewItems[idx].parameters);
         return;
     }
 
@@ -4573,6 +4700,36 @@ LRESULT CALLBACK WindowProc(
             g_config.height = height;
             RenderFrame(hwnd);
 
+            // Resize 时重新定位 prompt overlay 里的 EDIT
+            if (g_prompt.active && g_prompt.edit && IsWindow(g_prompt.edit))
+            {
+                const int cardW = 380;
+                const int cardH = 220;
+                const int cardX = (width - cardW) / 2;
+                const int cardY = (height - cardH) / 2;
+
+                const int inputPadL = 24;
+                const int inputTop = cardY + 68;
+                const int inputH = 32;
+                const int inputX = cardX + inputPadL;
+                const int inputY = inputTop;
+                const int inputW = cardW - inputPadL * 2;
+
+                const int editPad = 4;
+                const int editVertOffset = 2;
+                const int editX = inputX + editPad;
+                const int editY = inputY + editPad + editVertOffset;
+                const int editW = inputW - editPad * 2;
+                const int editH = inputH - editPad * 2;
+
+                POINT screenPt = { editX, editY };
+                ClientToScreen(hwnd, &screenPt);
+                MoveWindow(g_prompt.edit, screenPt.x, screenPt.y, editW, editH, TRUE);
+
+                g_prompt.cardRect = { cardX, cardY, cardX + cardW, cardY + cardH };
+                g_prompt.inputRect = { inputX, inputY, inputX + inputW, inputY + inputH };
+            }
+
             // Keep the in-place rename editor over the strip.
             if (g_renameActive)
                 LayoutRenameEditor();
@@ -4583,6 +4740,43 @@ LRESULT CALLBACK WindowProc(
     case WM_MOVE:
         if (g_renameActive)
             LayoutRenameEditor();
+
+        // 窗口移动时重新定位 prompt 里的 EDIT
+        if (g_prompt.active && g_prompt.edit && IsWindow(g_prompt.edit))
+        {
+            RECT clientRect;
+            GetClientRect(hwnd, &clientRect);
+            const int width = clientRect.right - clientRect.left;
+            const int height = clientRect.bottom - clientRect.top;
+
+            const int cardW = 380;
+            const int cardH = 220;
+            const int cardX = (width - cardW) / 2;
+            const int cardY = (height - cardH) / 2;
+
+            const int inputPadL = 24;
+            const int inputTop = cardY + 68;
+            const int inputH = 32;
+            const int inputX = cardX + inputPadL;
+            const int inputY = inputTop;
+            const int inputW = cardW - inputPadL * 2;
+
+            const int editPad = 4;
+            const int editVertOffset = 2;
+            const int editX = inputX + editPad;
+            const int editY = inputY + editPad + editVertOffset;
+            const int editW = inputW - editPad * 2;
+            const int editH = inputH - editPad * 2;
+
+            POINT screenPt = { editX, editY };
+            ClientToScreen(hwnd, &screenPt);
+            MoveWindow(g_prompt.edit, screenPt.x, screenPt.y, editW, editH, TRUE);
+
+            g_prompt.cardRect = { cardX, cardY, cardX + cardW, cardY + cardH };
+            g_prompt.inputRect = { inputX, inputY, inputX + inputW, inputY + inputH };
+
+            RenderFrame(hwnd);
+        }
         return 0;
 
     case WM_EXITSIZEMOVE:
@@ -4641,6 +4835,16 @@ LRESULT CALLBACK WindowProc(
         if (LOWORD(wParam) == IDM_ITEM_LOCATION)
         {
             RevealContextItem();
+            return 0;
+        }
+        if (LOWORD(wParam) == IDM_ITEM_PARAMETERS)
+        {
+            ShowParametersContextItem(hwnd);
+            return 0;
+        }
+        if (LOWORD(wParam) == IDM_ITEM_DUPLICATE_WITH_PARAMS)
+        {
+            ShowDuplicateWithParamsContextItem(hwnd);
             return 0;
         }
         break;
@@ -4706,7 +4910,8 @@ LRESULT CALLBACK WindowProc(
                 {
                     // Clear immediately — the launcher hides itself on open
                     ClearPreselection();
-                    OpenItem(ViewItems[preselect].path);
+                    OpenItem(ViewItems[preselect].path,
+                        ViewItems[preselect].parameters);
                 }
                 else
                 {
@@ -4828,6 +5033,10 @@ LRESULT CALLBACK WindowProc(
 
     case WM_RBUTTONUP:
         {
+            // Prompt 弹窗期间屏蔽右键菜单
+            if (g_prompt.active)
+                return 0;
+
             // Any mouse click clears the keyboard preselection
             if (ClearPreselection())
                 RenderFrame(hwnd);
@@ -4860,6 +5069,38 @@ LRESULT CALLBACK WindowProc(
 
     case WM_LBUTTONDOWN:
         {
+            // Prompt overlay intercept: its dim backdrop / card / buttons
+            // are painted by us, so only the EDIT itself gets native click
+            // messages. Anything else we hit-test here.
+            if (g_prompt.active)
+            {
+                POINT pt = { static_cast<LONG>(LOWORD(lParam)),
+                             static_cast<LONG>(HIWORD(lParam)) };
+
+                if (PtInRect(&g_prompt.okRect, pt))
+                {
+                    OkPromptOverlay();
+                    RenderFrame(hwnd);
+                    return 0;
+                }
+                if (PtInRect(&g_prompt.cancelRect, pt))
+                {
+                    CancelPromptOverlay();
+                    RenderFrame(hwnd);
+                    return 0;
+                }
+                // Click outside the card dim area = cancel; clicks inside
+                // the card but on neither button (e.g. the EDIT area) fall
+                // through so the EDIT can handle focus/selection itself.
+                if (!PtInRect(&g_prompt.cardRect, pt))
+                {
+                    CancelPromptOverlay();
+                    RenderFrame(hwnd);
+                    return 0;
+                }
+                return 0;
+            }
+
             // Any mouse click clears the keyboard preselection
             if (ClearPreselection())
                 RenderFrame(hwnd);
@@ -5001,6 +5242,31 @@ LRESULT CALLBACK WindowProc(
                 static_cast<short>(LOWORD(lParam)),
                 static_cast<short>(HIWORD(lParam))};
 
+            // Prompt 弹窗期间：只处理 prompt_ok / prompt_cancel 按钮的
+            // hover，屏蔽 item 列表 / scrollbar / 其他 button 的交互
+            if (g_prompt.active)
+            {
+                int newHoverIndex = -1;
+                for (size_t i = 0; i < ActionAreas.size(); ++i)
+                {
+                    const ActionArea& area = ActionAreas[i];
+                    if ((area.key == L"prompt_ok" || area.key == L"prompt_cancel") &&
+                        pt.x >= area.x && pt.x < area.x + area.width &&
+                        pt.y >= area.y && pt.y < area.y + area.height)
+                    {
+                        newHoverIndex = static_cast<int>(i);
+                        break;
+                    }
+                }
+
+                if (newHoverIndex != g_hoveredAreaIndex)
+                {
+                    g_hoveredAreaIndex = newHoverIndex;
+                    RenderFrame(hwnd);
+                }
+                return 0;
+            }
+
             // Scrollbar thumb drag: mouse dy maps to scroll offset through
             // travel/maxOffset. Applied immediately (no easing) so the
             // thumb sticks to the cursor; the frame loop presents the new
@@ -5136,6 +5402,10 @@ LRESULT CALLBACK WindowProc(
         return 0;
 
     case WM_MOUSEWHEEL:
+        // Prompt 弹窗期间屏蔽滚轮滚动 item 列表
+        if (g_prompt.active)
+            return 0;
+
         // The in-place editor is anchored to one grid cell, so the grid
         // must stay put while an item label is being renamed. (Wheel
         // messages reach the launcher even though the EDIT has focus,
@@ -5197,6 +5467,10 @@ LRESULT CALLBACK WindowProc(
         return 0;
 
     case WM_SETCURSOR:
+        // Prompt 弹窗期间也让 HitTestArea 生效（cursor 分发里已经
+        // 用 area->type / area->key 判断，prompt_ok / prompt_cancel 会
+        // 自动走 button→Hand 分支，item/opacity/scrollbar 被屏蔽）
+
         // Show the hand cursor while hovering a button-type area;
         // anything else falls through to the default arrow/sizing cursor
         if (LOWORD(lParam) == HTCLIENT)
@@ -5217,6 +5491,15 @@ LRESULT CALLBACK WindowProc(
                 pt.y >= vaTop && pt.y < vaBottom;
 
             const ActionArea* area = HitTestArea(ActionAreas, pt.x, pt.y);
+
+            // Prompt 弹窗期间：只允许 prompt_ok / prompt_cancel 的
+            // HitTestArea 结果生效，其他 item / opacity / back / theme /
+            // scrollbar 一律当作没命中
+            if (g_prompt.active && area &&
+                area->key != L"prompt_ok" && area->key != L"prompt_cancel")
+            {
+                area = nullptr;
+            }
 
             if (area && area->type == L"button")
             {
@@ -5247,17 +5530,75 @@ LRESULT CALLBACK WindowProc(
         }
         break;
 
-	case WM_KILLFOCUS:
+    // Prompt EDIT（WS_POPUP，owner=g_hwnd）的颜色处理
+    // EDIT 会把 WM_CTLCOLOREDIT 发给 owner，不是发给自己
+    case WM_CTLCOLORSTATIC:
+    case WM_CTLCOLOREDIT:
+        {
+            HWND sender = reinterpret_cast<HWND>(lParam);
+            if (sender == g_prompt.edit && g_prompt.active)
+            {
+                HDC dc = reinterpret_cast<HDC>(wParam);
+                SetTextColor(dc, g_promptEditTextColor);
+                SetBkColor(dc, g_promptEditBgColor);
+                SetBkMode(dc, OPAQUE);
+                // 返回卡片同色 solid brush —— 系统每次重绘前用它刷整个客户区，
+                // 覆盖掉所有选中残留的蓝色。
+                static HBRUSH cachedBrush = nullptr;
+                static COLORREF cachedColor = 0;
+                if (cachedBrush == nullptr || cachedColor != g_promptEditBgColor)
+                {
+                    if (cachedBrush) DeleteObject(cachedBrush);
+                    cachedBrush = CreateSolidBrush(g_promptEditBgColor);
+                    cachedColor = g_promptEditBgColor;
+                }
+                return reinterpret_cast<LRESULT>(cachedBrush);
+            }
+            break;
+        }
+
+    case WM_KILLFOCUS:
+		{
 		g_hoveredAreaIndex = -1;
 		g_trackMouseActive = false;
 		g_draggingScrollbar = false;
 		CancelItemDrag();
-		// The webpage-name prompt, the rename editor and the item context
-		// menu are owned/transient windows that take focus while the
-		// launcher stays on screen; losing focus to them must not hide it.
-		if (!g_webNamePromptActive && !g_renameActive &&
-			!IsContextMenuVisible())
+
+		HWND next = reinterpret_cast<HWND>(wParam);
+
+		// prompt 的 EDIT 抢了焦点 → 内部 transient，跳过
+		if (g_prompt.active && next &&
+			IsWindow(next) && next == g_prompt.edit)
+			return 0;
+
+		// rename / context menu 抢焦点 → 内部 transient
+		if (g_renameActive || IsContextMenuVisible())
+			return 0;
+
+		// prompt 还在，但焦点被外部抢走了 → 一起隐藏
+		if (g_prompt.active)
+		{
+			ClosePromptOverlay();
 			ShowWindow(hwnd, SW_HIDE);
+			return 0;
+		}
+
+		ShowWindow(hwnd, SW_HIDE);
+		return 0;
+		}
+
+	case WM_ACTIVATEAPP:
+		// wParam=FALSE → 整个线程失活。这只发生在外部程序抢焦点
+		// （Alt+Tab / 点桌面 / 点任务栏），我们自己的 transient UI
+		// SetForegroundWindow 不会触发 WM_ACTIVATEAPP。
+		if (!wParam)
+		{
+			if (g_prompt.active)
+				ClosePromptOverlay();
+			if (IsWindowVisible(hwnd) && !g_renameActive &&
+				!IsContextMenuVisible())
+				ShowWindow(hwnd, SW_HIDE);
+		}
 		return 0;
 
     case WM_DROPFILES:
