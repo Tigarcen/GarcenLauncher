@@ -12,6 +12,7 @@ struct Item
     std::wstring name;
     std::wstring path;
     std::wstring parameters;
+    bool runAsAdmin = false;
     std::vector<Item> children;
 };
 

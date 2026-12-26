@@ -27,10 +27,12 @@ struct ActionArea
 
 // Open the file or folder at the given path with the default shell
 // handler. When `parameters` is non-empty it is passed as the second
-// argument of ShellExecuteW (lpParameters). Returns true when the shell
-// accepted the request.
+// argument of ShellExecuteW (lpParameters). When `runAsAdmin` is true
+// the item is launched through the "runas" verb (UAC elevation).
+// Returns true when the shell accepted the request.
 bool OpenItem(const std::wstring& path,
-    const std::wstring& parameters = std::wstring());
+    const std::wstring& parameters = std::wstring(),
+    bool runAsAdmin = false);
 
 // ========================================
 // Action area

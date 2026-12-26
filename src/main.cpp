@@ -153,6 +153,8 @@ constexpr UINT IDM_ITEM_RENAME = 2101;
 constexpr UINT IDM_ITEM_LOCATION = 2102;
 constexpr UINT IDM_ITEM_PARAMETERS = 2103;
 constexpr UINT IDM_ITEM_DUPLICATE_WITH_PARAMS = 2104;
+constexpr UINT IDM_ITEM_RUN_AS_ADMIN_ONCE = 2105;
+constexpr UINT IDM_ITEM_TOGGLE_RUN_AS_ADMIN = 2106;
 
 // Item the open context menu belongs to, plus the Levels stack captured
 // when it was opened. Both commands verify the stack so a navigation that
@@ -1373,6 +1375,22 @@ void DrawFrameContent(int width, int height)
                     g_renameActive &&
                         g_renameTarget == RenameTarget::Item &&
                         static_cast<int>(i) == g_renameItemIndex);
+
+                // Default-admin marker: 10×10 circle at (10, 10) inside the
+                // item area, #04d86a, anti-aliased.
+                if (i < ViewItems.size() &&
+                    ViewItems[itemIndex].children.empty() &&
+                    ViewItems[itemIndex].runAsAdmin)
+                {
+                    Gdiplus::SolidBrush adminDotBrush(
+                        Gdiplus::Color(255, 0x04, 0xd8, 0x6a));
+                    graphics.FillEllipse(
+                        &adminDotBrush,
+                        static_cast<Gdiplus::REAL>(area.x) + 10.0f,
+                        static_cast<Gdiplus::REAL>(area.y) - fracOffset + 10.0f,
+                        10.0f,
+                        10.0f);
+                }
             }
         }
 
@@ -2579,17 +2597,25 @@ static void ShowItemContextMenu(HWND hwnd, int itemIndex)
     if (itemIndex < 0 || itemIndex >= static_cast<int>(ViewItems.size()))
         return;
 
-    static const wchar_t* const leafLabels[] = {
+    const wchar_t* adminToggleLabel = ViewItems[itemIndex].runAsAdmin
+        ? L"默认管理员运行：开 / Default Admin: On"
+        : L"默认管理员运行：关 / Default Admin: Off";
+
+    const wchar_t* const leafLabels[] = {
         L"重命名 / Rename",
         L"位置 / Location",
         L"修改启动参数 / Parameters",
         L"复制此项带参数 / Duplicate With Parameters",
+        L"管理员运行(仅一次) / Run As Admin (Once)",
+        adminToggleLabel,
     };
     static const UINT leafIds[] = {
         IDM_ITEM_RENAME,
         IDM_ITEM_LOCATION,
         IDM_ITEM_PARAMETERS,
         IDM_ITEM_DUPLICATE_WITH_PARAMS,
+        IDM_ITEM_RUN_AS_ADMIN_ONCE,
+        IDM_ITEM_TOGGLE_RUN_AS_ADMIN,
     };
 
     static const wchar_t* const groupLabels[] = {
@@ -2602,7 +2628,7 @@ static void ShowItemContextMenu(HWND hwnd, int itemIndex)
 
     if (ViewItems[itemIndex].children.empty())
     {
-        ShowContextMenu(hwnd, g_config, leafLabels, leafIds, 4,
+        ShowContextMenu(hwnd, g_config, leafLabels, leafIds, 6,
             cursor.x, cursor.y);
     }
     else
@@ -2698,6 +2724,57 @@ static void ShowParametersContextItem(HWND hwnd)
 
     if (index >= 0 && index < static_cast<int>(cur->size()))
         (*cur)[index].parameters = result;
+
+    UpdateList(g_items);
+    RenderFrame(hwnd);
+}
+
+// "管理员运行(仅一次)": launch the item elevated once without changing
+// its saved default.
+static void RunContextItemAsAdminOnce()
+{
+    if (g_contextLevels != Levels)
+        return;
+
+    const int index = g_contextItemIndex;
+
+    if (index < 0 || index >= static_cast<int>(ViewItems.size()))
+        return;
+
+    if (!ViewItems[index].children.empty())
+        return;
+
+    OpenItem(ViewItems[index].path, ViewItems[index].parameters, true);
+}
+
+// "默认管理员运行": toggle the persisted runAsAdmin flag for this leaf.
+static void ToggleContextItemRunAsAdmin(HWND hwnd)
+{
+    if (g_contextLevels != Levels)
+        return;
+
+    const int index = g_contextItemIndex;
+
+    if (index < 0 || index >= static_cast<int>(ViewItems.size()))
+        return;
+
+    if (!ViewItems[index].children.empty())
+        return;
+
+    const bool next = !ViewItems[index].runAsAdmin;
+    ViewItems[index].runAsAdmin = next;
+
+    // Mirror the change into the persistent g_items tree via Levels.
+    std::vector<Item>* cur = &g_items;
+    for (int levelIdx : Levels)
+    {
+        if (levelIdx < 0 || levelIdx >= static_cast<int>(cur->size()))
+            return;
+        cur = &(*cur)[levelIdx].children;
+    }
+
+    if (index < static_cast<int>(cur->size()))
+        (*cur)[index].runAsAdmin = next;
 
     UpdateList(g_items);
     RenderFrame(hwnd);
@@ -4506,7 +4583,8 @@ static void ActivateItem(HWND hwnd, int idx)
 
     if (ViewItems[idx].children.empty())
     {
-        OpenItem(ViewItems[idx].path, ViewItems[idx].parameters);
+        OpenItem(ViewItems[idx].path, ViewItems[idx].parameters,
+            ViewItems[idx].runAsAdmin);
         return;
     }
 
@@ -4847,6 +4925,16 @@ LRESULT CALLBACK WindowProc(
             ShowDuplicateWithParamsContextItem(hwnd);
             return 0;
         }
+        if (LOWORD(wParam) == IDM_ITEM_RUN_AS_ADMIN_ONCE)
+        {
+            RunContextItemAsAdminOnce();
+            return 0;
+        }
+        if (LOWORD(wParam) == IDM_ITEM_TOGGLE_RUN_AS_ADMIN)
+        {
+            ToggleContextItemRunAsAdmin(hwnd);
+            return 0;
+        }
         break;
 
     case WM_SYSKEYDOWN:
@@ -4911,7 +4999,8 @@ LRESULT CALLBACK WindowProc(
                     // Clear immediately — the launcher hides itself on open
                     ClearPreselection();
                     OpenItem(ViewItems[preselect].path,
-                        ViewItems[preselect].parameters);
+                        ViewItems[preselect].parameters,
+                        ViewItems[preselect].runAsAdmin);
                 }
                 else
                 {

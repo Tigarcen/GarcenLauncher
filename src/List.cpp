@@ -255,6 +255,30 @@ static bool TryGetString(
     return raw != nullptr;
 }
 
+static bool TryGetBool(
+    ABI::Windows::Data::Json::IJsonObject* object,
+    const wchar_t* name,
+    bool& result)
+{
+    ListScopedHString key;
+
+    if (!key.Create(name, wcslen(name)))
+        return false;
+
+    ListComPtr<ABI::Windows::Data::Json::IJsonValue> value;
+
+    if (FAILED(object->GetNamedValue(key.Get(), &value)))
+        return false;
+
+    boolean flag = 0;
+
+    if (FAILED(value->GetBoolean(&flag)))
+        return false;
+
+    result = flag != 0;
+    return true;
+}
+
 static bool ParseItem(
     ABI::Windows::Data::Json::IJsonObject* object,
     Item& item);
@@ -292,6 +316,7 @@ static bool ParseItem(
     TryGetString(object, L"name", item.name);
     TryGetString(object, L"path", item.path);
     TryGetString(object, L"parameters", item.parameters);
+    TryGetBool(object, L"runAsAdmin", item.runAsAdmin);
 
     ListScopedHString childrenKey;
 
@@ -393,6 +418,9 @@ static void SerializeItem(const Item& item, std::wstring& out)
 
     out += L",\"parameters\":";
     AppendJsonEscaped(out, item.parameters);
+
+    out += L",\"runAsAdmin\":";
+    out += item.runAsAdmin ? L"true" : L"false";
 
     out += L",\"children\":";
     SerializeItemArray(item.children, out);

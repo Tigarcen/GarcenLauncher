@@ -2,7 +2,10 @@
 
 #include <shellapi.h>
 
-bool OpenItem(const std::wstring& path, const std::wstring& parameters)
+bool OpenItem(
+    const std::wstring& path,
+    const std::wstring& parameters,
+    bool runAsAdmin)
 {
     if (path.empty())
     {
@@ -33,6 +36,19 @@ bool OpenItem(const std::wstring& path, const std::wstring& parameters)
 
     if (!owner)
         owner = GetDesktopWindow();
+
+    if (runAsAdmin)
+    {
+        SHELLEXECUTEINFOW info = {};
+        info.cbSize = sizeof(info);
+        info.hwnd = owner;
+        info.lpVerb = L"runas";
+        info.lpFile = path.c_str();
+        info.lpParameters = parameters.empty() ? nullptr : parameters.c_str();
+        info.nShow = SW_SHOWNORMAL;
+
+        return ShellExecuteExW(&info) == TRUE;
+    }
 
     const HINSTANCE result = ShellExecuteW(
         owner,
