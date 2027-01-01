@@ -3137,6 +3137,9 @@ static bool AddDroppedPathMerging(
 // Drag hover (insertion indicator)
 // ========================================
 
+// Columns used by the current grid layout (mirrors GetItemsAreas)
+static int ItemsPerRow();
+
 // Decide where the insertion indicator belongs for the given client point.
 // Called from the OLE drop target while files are still being dragged.
 static void UpdateInsertionIndicator(int clientX, int clientY)
@@ -3227,7 +3230,7 @@ static void UpdateInsertionIndicator(int clientX, int clientY)
         g_insertionSide = InsertionSide::Right;
         g_insertionIndex = hovered + 1;
     }
-    else if (hovered > 0)
+    else if (hovered > 0 && hovered % ItemsPerRow() != 0)
     {
         // Left third: insert before this item, i.e. after the previous one
         g_insertionArea = ActionAreas[hovered - 1];
@@ -3236,10 +3239,10 @@ static void UpdateInsertionIndicator(int clientX, int clientY)
     }
     else
     {
-        // No previous item: anchor the line to this item's left edge
+        // First item of a row: anchor the line to this item's left edge
         g_insertionArea = current;
         g_insertionSide = InsertionSide::Left;
-        g_insertionIndex = 0;
+        g_insertionIndex = hovered;
     }
 
     g_insertionVisible = true;
@@ -4290,7 +4293,7 @@ static void UpdateDragTarget(HWND hwnd, int mx, int my)
         // Before this item
         g_dragInsertVisible = true;
 
-        if (hovered == 0)
+        if (hovered == 0 || hovered % ItemsPerRow() == 0)
         {
             g_dragInsertArea = area;
             g_dragInsertSide = InsertionSide::Left;
